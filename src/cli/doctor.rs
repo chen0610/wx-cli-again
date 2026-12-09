@@ -281,12 +281,12 @@ fn run_checks() -> Vec<Check> {
     }
 
     // daemon sock
-    let sock = config::sock_path();
+    let sock_alive = crate::cli::transport::is_alive();
     out.push(Check {
         name: "daemon socket".into(),
-        ok: sock.exists(),
-        detail: if sock.exists() {
-            sock.display().to_string()
+        ok: sock_alive,
+        detail: if sock_alive {
+            "已运行".to_string()
         } else {
             "未运行（首次查询会自动启动）".into()
         },
