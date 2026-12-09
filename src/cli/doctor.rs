@@ -3,6 +3,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 use crate::config;
@@ -339,16 +340,8 @@ fn format_missing_preview(items: &[scanner::MissingDb], max: usize) -> String {
 }
 
 fn find_wechat_pid() -> Option<u32> {
-    let out = Command::new("pgrep").args(["-x", "WeChat"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
+    // 跨平台：Windows 认 Weixin.exe / WeChat.exe，macOS/Linux 用 pgrep 认 WeChat/Weixin/wechat
+    scanner::find_wechat_pids().into_iter().next()
 }
 
 fn read_key_for(keys_path: &Path, rel: &str) -> Option<String> {

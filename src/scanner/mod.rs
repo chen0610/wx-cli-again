@@ -9,6 +9,41 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+/// 返回当前正在运行的微信主进程 PID 列表。
+///
+/// - Windows：微信 4.x 主进程名为 `Weixin.exe`（4.0 以前为 `WeChat.exe`），两者都认；
+/// - macOS / Linux：进程名为 `WeChat`（4.0 以前）或 `Weixin` / `wechat`（4.x），
+///   用 `pgrep -x` 逐个名字尝试。
+pub fn find_wechat_pids() -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::find_wechat_pids();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let names: &[&str] = if cfg!(target_os = "macos") {
+            &["WeChat", "Weixin"]
+        } else {
+            &["wechat", "weixin", "WeChat"]
+        };
+        let mut pids = Vec::new();
+        for name in names {
+            if let Ok(out) = std::process::Command::new("pgrep").args(["-x", name]).output() {
+                if out.status.success() {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Ok(pid) = line.trim().parse::<u32>() {
+                            if !pids.contains(&pid) {
+                                pids.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pids
+    }
+}
+
 /// 扫描到的一条密钥记录
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyEntry {

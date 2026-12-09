@@ -24,8 +24,8 @@ use super::{
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
-/// 查找所有 Weixin.exe 进程 PID
-fn find_wechat_pids() -> Vec<u32> {
+/// 查找所有微信主进程 PID（微信 4.x 为 Weixin.exe，4.0 以前为 WeChat.exe）
+pub(crate) fn find_wechat_pids() -> Vec<u32> {
     // SAFETY: CreateToolhelp32Snapshot 标准 Windows API
     let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
@@ -46,7 +46,7 @@ fn find_wechat_pids() -> Vec<u32> {
         loop {
             let name =
                 std::ffi::CStr::from_ptr(entry.szExeFile.as_ptr() as *const i8).to_string_lossy();
-            if name.eq_ignore_ascii_case("Weixin.exe") {
+            if name.eq_ignore_ascii_case("Weixin.exe") || name.eq_ignore_ascii_case("WeChat.exe") {
                 pids.push(entry.th32ProcessID);
             }
             if Process32Next(snap, &mut entry).is_err() {
