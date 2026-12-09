@@ -36,6 +36,7 @@ pub struct ScanOptions<'a> {
     /// 内存扫描未配齐时是否自动进入 hook
     pub auto_hook: bool,
     /// 已有仍有效的密钥（避免已配齐时仍进入 hook）
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // Windows/Linux 扫描器暂不消费；macOS hook 路径使用
     pub known: &'a [KeyEntry],
 }
 
@@ -333,6 +334,17 @@ pub(crate) fn is_writable_readable_page(protect: u32) -> bool {
             || x == WIN_PAGE_EXECUTE_READWRITE
             || x == WIN_PAGE_EXECUTE_WRITECOPY
     )
+}
+
+/// 判断 Windows 页面保护是否可读。
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_readable_page(protect: u32) -> bool {
+    const WIN_PAGE_READONLY: u32 = 0x02;
+    const WIN_PAGE_EXECUTE_READ: u32 = 0x20;
+    let base = protect & !(WIN_PAGE_GUARD | WIN_PAGE_NOCACHE | WIN_PAGE_WRITECOMBINE);
+    base == WIN_PAGE_READONLY
+        || base == WIN_PAGE_EXECUTE_READ
+        || is_writable_readable_page(protect)
 }
 
 /// `x'<64hex_key><32hex_salt>'` 模式的最大字节长度（含前后引号）。
