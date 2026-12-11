@@ -32,6 +32,13 @@ pub struct Config {
     pub decrypted_dir: PathBuf,
     #[serde(default)]
     pub wechat_process: String,
+    /// V2 图片解码 key 缓存文件（按 wxid 存 AES key + xor key）。
+    ///
+    /// 可选：缺省时落在 `<db_dir>/.image_key_cache.json`。写入成功过一次后，
+    /// 后续 `wx extract` V2 图片不再需要微信进程在跑 / 管理员权限内存扫描。
+    /// 设为 `false` 可禁用缓存（每次都重新派生）。
+    #[serde(default)]
+    pub image_key_file: Option<PathBuf>,
 }
 
 /// 从当前工作目录 / <exe_dir> / $HOME/.wx-cli 加载配置
@@ -82,12 +89,34 @@ pub fn load_config() -> Result<Config> {
         .unwrap_or(default_wechat_process())
         .to_string();
 
+    let image_key_file = raw
+        .get("image_key_file")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty() && s.trim() != "false")
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() {
+                p
+            } else {
+                base_dir.join(p)
+            }
+        });
+
     Ok(Config {
-        db_dir,
+        db_dir: db_dir.clone(),
         keys_file,
         decrypted_dir,
         wechat_process,
+        image_key_file,
     })
+}
+
+/// 解析 V2 图片 key 缓存文件路径。config 显式配置优先；否则默认放
+/// `<db_dir>/.image_key_cache.json`（跟微信数据同目录，便于随数据迁移）。
+pub fn image_key_cache_path(cfg: &Config) -> PathBuf {
+    cfg.image_key_file
+        .clone()
+        .unwrap_or_else(|| cfg.db_dir.join(".image_key_cache.json"))
 }
 
 fn find_config_file() -> Result<PathBuf> {

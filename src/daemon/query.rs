@@ -5306,6 +5306,8 @@ pub async fn q_extract(
         // 所以这里桥接时必须把 provider 的 xor_key 透传给 V2KeyMaterial。
         // 缺 key 时让 decoder 自己抛带诊断的错。
         let provider = image_key::default_provider();
+        // provider 失败原因留档：dispatch 失败时附加到错误链，供 CLI/下游展示
+        let mut key_error_note: Option<String> = None;
         let key_material = if let Some(p) = provider.as_ref() {
             // 从 wxchat_base 末段拿 wxid
             let wxid = wxchat_base2
@@ -5319,10 +5321,14 @@ pub async fn q_extract(
                 match p.get_key(&wxid) {
                     Ok(km) => Some(km),
                     Err(e) => {
+                        // 失败原因保留到外层：若 .dat 真是 V2，decoder 的错误会引用它，
+                        // CLI/desktop-mobile 能拿到完整因果链而不是只看到一句 unsupported。
+                        let msg = e.to_string();
                         eprintln!(
                             "[extract] image key 提取失败 (wxid={}): {} — V2 文件将无法解码",
-                            wxid, e
+                            wxid, msg
                         );
+                        key_error_note = Some(msg);
                         None
                     }
                 }
@@ -5338,7 +5344,12 @@ pub async fn q_extract(
             None => V2KeyMaterial::default(),
         };
 
-        let decoded = decoder::dispatch(&dat_bytes, v2_key)?;
+        let decoded = decoder::dispatch(&dat_bytes, v2_key).map_err(|err| {
+            match key_error_note.as_deref() {
+                Some(note) => anyhow::anyhow!("{:#} （此前 image key 提取失败：{}）", err, note),
+                None => anyhow::anyhow!("{:#}", err),
+            }
+        })?;
 
         // 写盘
         std::fs::write(&output_path2, &decoded.data)

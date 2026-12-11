@@ -32,6 +32,62 @@ pub struct ImageKeyMaterial {
     pub xor_key: u8,
 }
 
+/// 磁盘缓存的 key 条目。serde 字段名即持久化格式。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CachedImageKey {
+    /// 缓存格式版本，当前为 1。校验失败一律按未命中处理（重新派生）。
+    pub version: u8,
+    /// 16 字节 AES key 的 ASCII 形式
+    pub aes_key: String,
+    pub xor_key: u8,
+}
+
+const CACHE_VERSION: u8 = 1;
+
+/// 读缓存：文件不存在 / 格式坏 / 版本不符 / 条目缺失都返回 None，由调用方重新派生。
+pub(crate) fn load_cached_image_key(path: &Path, wxid: &str) -> Option<ImageKeyMaterial> {
+    let content = fs::read_to_string(path).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let entry = v.get(&normalize_wxid(wxid))?;
+    let cached: CachedImageKey = serde_json::from_value(entry.clone()).ok()?;
+    if cached.version != CACHE_VERSION {
+        return None;
+    }
+    let bytes = cached.aes_key.as_bytes();
+    if bytes.len() != 16 || !bytes.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut aes_key = [0u8; 16];
+    aes_key.copy_from_slice(bytes);
+    Some(ImageKeyMaterial { aes_key, xor_key: cached.xor_key })
+}
+
+/// 写缓存：把当前 wxid 的 key 合并进已有文件后落盘。写失败不报错（缓存是优化项），
+/// 调用方拿到正确 key 即可继续；下次运行会再试一次。
+pub(crate) fn save_cached_image_key(path: &Path, wxid: &str, material: ImageKeyMaterial) {
+    let mut root = serde_json::Map::new();
+    if let Ok(content) = fs::read_to_string(path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(obj) = v.as_object() {
+                for (k, val) in obj {
+                    root.insert(k.clone(), val.clone());
+                }
+            }
+        }
+    }
+    let aes_key = String::from_utf8_lossy(&material.aes_key).into_owned();
+    let cached = CachedImageKey { version: CACHE_VERSION, aes_key, xor_key: material.xor_key };
+    if let Ok(entry) = serde_json::to_value(&cached) {
+        root.insert(normalize_wxid(wxid), entry);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(pretty) = serde_json::to_string_pretty(&serde_json::Value::Object(root)) {
+            let _ = fs::write(path, pretty);
+        }
+    }
+}
+
 /// 单个 wxid 的 V2 image key 提取接口。
 ///
 /// 实现者负责跨调用缓存（一台机器上同一 wxid 的 image key 在微信不重启时通常稳定）。
@@ -318,7 +374,10 @@ fn regex32() -> &'static Regex {
 
 #[cfg(test)]
 mod tests {
-    use super::{ascii_alnum_candidates, normalize_wxid, same_wxid};
+    use super::{
+        ascii_alnum_candidates, load_cached_image_key, normalize_wxid, same_wxid,
+        save_cached_image_key, ImageKeyMaterial,
+    };
 
     #[test]
     fn regex_candidates_respect_boundaries() {
@@ -338,5 +397,44 @@ mod tests {
         assert_eq!(normalize_wxid("wxid_abc_def"), "wxid_abc");
         assert_eq!(normalize_wxid("your_wxid_a1b2"), "your_wxid");
         assert!(same_wxid("your_wxid_a1b2", "your_wxid"));
+    }
+
+    #[test]
+    fn disk_cache_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("wx-cli-ikc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+
+        let material = ImageKeyMaterial { aes_key: *b"0123456789abcdef", xor_key: 0x88 };
+        assert!(load_cached_image_key(&path, "wxid_test_a1b2").is_none());
+        save_cached_image_key(&path, "wxid_test_a1b2", material);
+        // 读的时候 wxid 归一化后也能命中
+        assert_eq!(load_cached_image_key(&path, "wxid_test"), Some(material));
+
+        // 第二个 wxid 写入不覆盖第一个
+        let other = ImageKeyMaterial { aes_key: *b"fedcba9876543210", xor_key: 0xa2 };
+        save_cached_image_key(&path, "wxid_other_c3d4", other);
+        assert_eq!(load_cached_image_key(&path, "wxid_test"), Some(material));
+        assert_eq!(load_cached_image_key(&path, "wxid_other"), Some(other));
+
+        // 坏文件 / 版本不符 / key 非法都不命中
+        std::fs::write(&path, "not json").unwrap();
+        assert!(load_cached_image_key(&path, "wxid_test").is_none());
+        // 版本不符不命中
+        let stale = serde_json::json!({
+            "wxid_test": { "version": 99, "aes_key": "0123456789abcdef", "xor_key": 1 },
+        });
+        std::fs::write(&path, stale.to_string()).unwrap();
+        assert!(load_cached_image_key(&path, "wxid_test").is_none());
+
+        // key 非法不命中
+        let bad = serde_json::json!({
+            "wxid_test": { "version": 1, "aes_key": "zzz", "xor_key": 1 },
+        });
+        std::fs::write(&path, bad.to_string()).unwrap();
+        assert!(load_cached_image_key(&path, "wxid_test").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -280,6 +280,14 @@ fn run_checks() -> Vec<Check> {
         });
     }
 
+    // 图片解码配置（V2 image key）—— 非致命：只影响 wx extract 的 V2 图片
+    out.push(Check {
+        name: "图片解码配置".into(),
+        ok: image_decode_config_ok(cfg.as_ref()),
+        detail: image_decode_config_detail(cfg.as_ref()),
+        fix: Some(image_decode_config_fix(cfg.as_ref())),
+    });
+
     // daemon sock
     let sock_alive = crate::cli::transport::is_alive();
     out.push(Check {
@@ -294,6 +302,34 @@ fn run_checks() -> Vec<Check> {
     });
 
     out
+}
+
+fn image_decode_config_ok(cfg: Option<&config::Config>) -> bool {
+    match cfg {
+        None => false,
+        Some(_) => true, // db_dir 可用即视为基础配置就绪；V2 key 属运行期能力
+    }
+}
+
+fn image_decode_config_detail(cfg: Option<&config::Config>) -> String {
+    match cfg {
+        None => "未初始化，无法评估".into(),
+        Some(c) => {
+            let cache = config::image_key_cache_path(c);
+            if cache.exists() {
+                format!("V2 key 缓存就绪（{}）", cache.display())
+            } else {
+                "V2 key 缓存未生成；legacy/V1 图片解码不受影响".into()
+            }
+        }
+    }
+}
+
+fn image_decode_config_fix(cfg: Option<&config::Config>) -> String {
+    match cfg {
+        None => "wx init".into(),
+        Some(_) => "解码 V2 图片时：确保微信在运行，或运行一次 wx extract 触发 key 提取（会写入缓存）".into(),
+    }
 }
 
 fn load_known_entries(keys_path: &Path) -> (usize, Vec<KeyEntry>) {

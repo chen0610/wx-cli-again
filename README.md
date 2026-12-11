@@ -313,6 +313,11 @@ V2 image key 提取：
 - **Windows**：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
 - **Linux**：上游空白，遇到 V2 .dat 会报 unsupported
 
+图片解码配置（V2 image key 缓存）：
+- key 首次提取成功后会写入 `image_key_file`（默认 `<db_dir>/.image_key_cache.json`），之后解码 V2 图片不再要求微信进程在跑或管理员权限
+- 可在 config.json 显式指定路径；设为 `"false"` 禁用缓存（每次重新派生）
+- `wx doctor` 会检查图片解码配置项
+
 ### 联系人 & 群组
 
 ```bash

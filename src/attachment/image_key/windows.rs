@@ -24,8 +24,8 @@ use crate::config;
 
 use super::{
     ascii_alnum_candidates, attach_root_for_db_dir, configured_db_dir_for_wxid,
-    derive_xor_key_from_v2_dat, find_v2_template_ciphertexts, verify_aes_key, ImageKeyMaterial,
-    ImageKeyProvider,
+    derive_xor_key_from_v2_dat, find_v2_template_ciphertexts, load_cached_image_key,
+    save_cached_image_key, verify_aes_key, ImageKeyMaterial, ImageKeyProvider,
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -34,16 +34,22 @@ const MAX_REGION_SIZE: usize = 50 * 1024 * 1024;
 pub struct WindowsImageKeyProvider {
     configured_db_dir: Result<PathBuf, String>,
     cache: Mutex<HashMap<String, ImageKeyMaterial>>,
+    /// 磁盘缓存路径；None = 禁用（config.image_key_file 设为 "false" 时）
+    disk_cache: Option<PathBuf>,
 }
 
 impl WindowsImageKeyProvider {
     pub fn from_current_config() -> Self {
-        let configured_db_dir = config::load_config()
-            .map(|cfg| cfg.db_dir)
-            .map_err(|err| err.to_string());
+        let cfg = config::load_config().ok();
+        let configured_db_dir = cfg
+            .as_ref()
+            .map(|c| c.db_dir.clone())
+            .ok_or_else(|| "config.json 不可读，请先 wx init".to_string());
+        let disk_cache = cfg.as_ref().map(config::image_key_cache_path);
         Self {
             configured_db_dir,
             cache: Mutex::new(HashMap::new()),
+            disk_cache,
         }
     }
 }
@@ -55,14 +61,31 @@ impl ImageKeyProvider for WindowsImageKeyProvider {
             return Ok(found);
         }
 
+        // 磁盘缓存命中即用：跳过微信进程内存扫描（微信未运行/非管理员时也能解码）
+        if let Some(path) = self.disk_cache.as_ref() {
+            if let Some(found) = load_cached_image_key(path, wxid) {
+                self.cache.lock().unwrap().insert(cache_key, found);
+                return Ok(found);
+            }
+        }
+
         let configured_db_dir = self
             .configured_db_dir
             .as_ref()
             .map_err(|err| anyhow::anyhow!("读取 config.db_dir 失败: {}", err))?;
         let db_dir = configured_db_dir_for_wxid(configured_db_dir, wxid);
         let attach_dir = attach_root_for_db_dir(&db_dir);
-        let key = derive_key_for_paths(&attach_dir)?;
+        let key = derive_key_for_paths(&attach_dir).map_err(|err| {
+            anyhow::anyhow!(
+                "{} —— V2 图片解码需要 image key。请确认微信正在运行且图片已加载，
+                或以管理员权限运行一次 wx extract（成功后 key 会缓存，之后无需微信在线）",
+                err
+            )
+        })?;
         self.cache.lock().unwrap().insert(cache_key, key);
+        if let Some(path) = self.disk_cache.as_ref() {
+            save_cached_image_key(path, wxid, key);
+        }
         Ok(key)
     }
 }

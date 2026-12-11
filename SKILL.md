@@ -289,6 +289,8 @@ V2 image key 提取（macOS / Windows 自动；Linux 暂不支持）：
 - macOS：`kvcomm` cache（`key_<uin>_*.statistic` 文件名取 uin → `md5(str(uin) + wxid)[:16]`）+ brute-force fallback；`xor_key = uin & 0xff`
 - Windows：扫 `Weixin.exe` 内存匹配 `[A-Za-z0-9]{32|16}` 候选，按 V2 template ciphertext-block 反验
 
+V2 image key 缓存：key 首次提取成功后写入 `image_key_file`（config.json 可配，默认 `<db_dir>/.image_key_cache.json`），之后 V2 图片解码不再依赖微信进程在线。`wx doctor` 有对应检查项。
+
 ### 收藏与统计
 
 ```bash

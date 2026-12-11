@@ -30,7 +30,12 @@ pub fn decode(file_bytes: &[u8], key: V2KeyMaterial<'_>) -> Result<DecodedImage>
     }
 
     let aes_key = key.aes_key.ok_or_else(|| {
-        anyhow!("V2 .dat: 需要 image AES key（codex 的 image_key 模块尚未填充）")
+        anyhow!(
+            "V2 .dat: 需要 image AES key 但没有拿到 —— 图片解码配置缺失。\
+             Windows 请确认微信 (Weixin.exe) 正在运行且该图片已加载；\
+             macOS/Linux 请查看 wx daemon 日志中的 image key 提取失败原因；\
+             也可在 config.json 配置 image_key_file 预先缓存 key"
+        )
     })?;
 
     let aes_size = u32::from_le_bytes(file_bytes[6..10].try_into().unwrap()) as usize;

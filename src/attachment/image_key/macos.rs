@@ -16,23 +16,29 @@ use crate::config;
 
 use super::{
     attach_root_for_db_dir, configured_db_dir_for_wxid, derive_xor_key_from_v2_dat,
-    find_v2_template_ciphertexts, join_components, normalize_wxid, verify_aes_key, wxid_from_db_dir,
-    ImageKeyMaterial, ImageKeyProvider,
+    find_v2_template_ciphertexts, join_components, load_cached_image_key, normalize_wxid,
+    save_cached_image_key, verify_aes_key, wxid_from_db_dir, ImageKeyMaterial, ImageKeyProvider,
 };
 
 pub struct MacosImageKeyProvider {
     configured_db_dir: Result<PathBuf, String>,
     cache: Mutex<HashMap<String, ImageKeyMaterial>>,
+    // 磁盘缓存路径；None = 禁用（config.image_key_file 设为 "false" 时）
+    disk_cache: Option<PathBuf>,
 }
 
 impl MacosImageKeyProvider {
     pub fn from_current_config() -> Self {
-        let configured_db_dir = config::load_config()
-            .map(|cfg| cfg.db_dir)
-            .map_err(|err| err.to_string());
+        let cfg = config::load_config().ok();
+        let configured_db_dir = cfg
+            .as_ref()
+            .map(|c| c.db_dir.clone())
+            .ok_or_else(|| "config.json 不可读，请先 wx init".to_string());
+        let disk_cache = cfg.as_ref().map(config::image_key_cache_path);
         Self {
             configured_db_dir,
             cache: Mutex::new(HashMap::new()),
+            disk_cache,
         }
     }
 }
@@ -44,14 +50,30 @@ impl ImageKeyProvider for MacosImageKeyProvider {
             return Ok(found);
         }
 
+        // 磁盘缓存命中即用：跳过 uin 派生 / brute-force fallback
+        if let Some(path) = self.disk_cache.as_ref() {
+            if let Some(found) = load_cached_image_key(path, wxid) {
+                self.cache.lock().unwrap().insert(cache_key, found);
+                return Ok(found);
+            }
+        }
+
         let configured_db_dir = self
             .configured_db_dir
             .as_ref()
             .map_err(|err| anyhow::anyhow!("读取 config.db_dir 失败: {}", err))?;
         let db_dir = configured_db_dir_for_wxid(configured_db_dir, wxid);
         let attach_dir = attach_root_for_db_dir(&db_dir);
-        let key = derive_key_for_paths(&db_dir, &attach_dir)?;
+        let key = derive_key_for_paths(&db_dir, &attach_dir).map_err(|err| {
+            anyhow::anyhow!(
+                "{} —— V2 图片解码需要 image key，请确认微信已登录且相关图片已加载后重试",
+                err
+            )
+        })?;
         self.cache.lock().unwrap().insert(cache_key, key);
+        if let Some(path) = self.disk_cache.as_ref() {
+            save_cached_image_key(path, wxid, key);
+        }
         Ok(key)
     }
 }
