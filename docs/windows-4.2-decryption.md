@@ -171,3 +171,29 @@ wx-cli 的自动扫描在 macOS/Linux 上可能仍然有效（取决于微信版
 - `wx extract` 端到端：95901 字节 PNG，签名/IEND 完整。
 - 删除缓存后重跑：磁盘派生路径独立命中，缓存重新生成 `aes_key=a0c52c4e10bc6d8a, xor_key=95(0x5f)`。
 - `cargo test image_key`：4 passed。
+
+## 更新：Windows 4.2.1.11 数据库密钥自动提取已跑通（2026-12-12）
+
+早前结论"4.2.1.11 无法自动提取数据库密钥"已被推翻。本轮用 Frida 验证 + 实跑确认：
+
+### 实测结果
+
+- `wx key extract`（无需 sudo/管理员）：**341 个候选 key，20/20 个数据库全部匹配**。
+- 此前报告"299 候选 0/20 匹配"是旧扫描器/旧样本的结论，现扫描器的 WCDB XOR 模式匹配已覆盖。
+
+### Frida 动态验证（机制确认）
+
+- contact.db 的 32 字节 raw key **不以原始字节形式**常驻任何 Weixin.exe 进程内存
+ （5 个进程 × 全区域扫描 raw key 字节 = 0 命中）。
+- 但完整的 99 字节 `x'<64hex_key><32hex_salt>'` 字符串以 **WCDB 固定 32 字节循环 XOR 混淆**
+  形式存在于主进程（PID 26368）的一个 `rw-` 私有区域（0x1ecbc6f4000，1.4MB）中，命中 1 处。
+- 解码后与 all_keys.json 中 contact.db 的 enc_key + salt 完全一致。
+- 这解释了为什么 raw-key 字节扫描找不到，而 `x'...'` 字符串模式（明文或 XOR 混淆）能命中。
+
+### 对 wx-cli 的意义
+
+- Windows 4.2.1.11 的数据库密钥提取主路径 = 扫 Weixin.exe 内存中的
+  `x'<key><salt>'` 字符串（明文 + `WCDB_CIPHER_XOR_MASK` XOR 混淆两种形态），
+  再用 SQLCipher HMAC-SHA512（`pbkdf2_sha512(key, salt^0x3a, 2)` 派生 mac_key）对每页反验。
+- 图片 V2 key 与数据库 key 是两条独立路径：图片 key 可纯磁盘派生（见上一节），
+  数据库 key 需要微信进程在运行（内存扫描）。
