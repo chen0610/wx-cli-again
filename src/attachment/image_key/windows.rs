@@ -1,12 +1,14 @@
 //! Windows V2 image AES key 提取。
 //!
-//! 扫 `Weixin.exe` 进程内存，匹配模式 `[A-Za-z0-9]{32}` / `[A-Za-z0-9]{16}`，
-//! 然后用 V2 模板 AES block 反验，控制 false positive。
+//! 主路径：磁盘派生——从 wxid 后缀（4 hex）+ xor_key 过滤候选 uin，
+//! 用 `md5(str(uin) + wxid)[:16]` 派生 AES key，再用 V2 模板反验。
+//! fallback：扫 `Weixin.exe` 进程内存，匹配 `[A-Za-z0-9]{32}` / `{16}` 候选。
 
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -25,7 +27,8 @@ use crate::config;
 use super::{
     ascii_alnum_candidates, attach_root_for_db_dir, configured_db_dir_for_wxid,
     derive_xor_key_from_v2_dat, find_v2_template_ciphertexts, load_cached_image_key,
-    save_cached_image_key, verify_aes_key, ImageKeyMaterial, ImageKeyProvider,
+    normalize_wxid, save_cached_image_key, verify_aes_key, wxid_from_db_dir, ImageKeyMaterial,
+    ImageKeyProvider,
 };
 
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
@@ -56,7 +59,7 @@ impl WindowsImageKeyProvider {
 
 impl ImageKeyProvider for WindowsImageKeyProvider {
     fn get_key(&self, wxid: &str) -> Result<ImageKeyMaterial> {
-        let cache_key = wxid.trim().to_string();
+        let cache_key = normalize_wxid(wxid);
         if let Some(found) = self.cache.lock().unwrap().get(&cache_key).copied() {
             return Ok(found);
         }
@@ -75,10 +78,9 @@ impl ImageKeyProvider for WindowsImageKeyProvider {
             .map_err(|err| anyhow::anyhow!("读取 config.db_dir 失败: {}", err))?;
         let db_dir = configured_db_dir_for_wxid(configured_db_dir, wxid);
         let attach_dir = attach_root_for_db_dir(&db_dir);
-        let key = derive_key_for_paths(&attach_dir).map_err(|err| {
+        let key = derive_key_for_paths(&db_dir, &attach_dir).map_err(|err| {
             anyhow::anyhow!(
-                "{} —— V2 图片解码需要 image key。请确认微信正在运行且图片已加载，
-                或以管理员权限运行一次 wx extract（成功后 key 会缓存，之后无需微信在线）",
+                "{} —— V2 图片解码需要 image key，请确认微信已登录且相关图片已加载后重试",
                 err
             )
         })?;
@@ -90,15 +92,21 @@ impl ImageKeyProvider for WindowsImageKeyProvider {
     }
 }
 
-fn derive_key_for_paths(attach_dir: &std::path::Path) -> Result<ImageKeyMaterial> {
+fn derive_key_for_paths(db_dir: &Path, attach_dir: &Path) -> Result<ImageKeyMaterial> {
     let templates = find_v2_template_ciphertexts(attach_dir, 3, 64)?;
     if templates.is_empty() {
         bail!("在 {} 下找不到 V2 模板文件", attach_dir.display());
     }
-    let xor_key = derive_xor_key_from_v2_dat(attach_dir, 10, 3)?
-        .map(|(key, _, _)| key)
-        .unwrap_or(0x88);
 
+    let (xor_key, _votes, _total) = derive_xor_key_from_v2_dat(attach_dir, 10, 3)?
+        .context("V2 .dat 样本不足，无法投票反推 xor_key")?;
+
+    // 主路径：磁盘派生（不需要微信进程在运行）
+    if let Some(found) = derive_key_from_disk(db_dir, xor_key, &templates) {
+        return Ok(found);
+    }
+
+    // fallback：内存扫描（需要微信在运行 + 管理员权限）
     let pid = find_wechat_pid().context("找不到 Weixin.exe 进程，请确认微信正在运行")?;
     let process = unsafe {
         OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
@@ -114,6 +122,119 @@ fn derive_key_for_paths(attach_dir: &std::path::Path) -> Result<ImageKeyMaterial
         aes_key: aes_key?,
         xor_key,
     })
+}
+
+/// 磁盘派生：从 wxid 后缀过滤候选 uin，用 md5(str(uin)+wxid)[:16] 派生 key。
+///
+/// xor_key 投票在 Windows 上可能平局（实测 21:21），因此投票值优先、其余候选依次尝试，
+/// 每个候选枚举 2^24 空间（uin & 0xff == candidate），suffix 过滤把 AES 验证压到
+/// 每候选约数百次，总开销可接受。返回 None 表示派生失败（调用方应 fallback 到内存扫描）。
+fn derive_key_from_disk(
+    db_dir: &Path,
+    voted_xor_key: u8,
+    templates: &[[u8; 16]],
+) -> Option<ImageKeyMaterial> {
+    let raw = wxid_from_db_dir(db_dir)?;
+    let idx = raw.rfind('_')?;
+    let suffix = &raw[idx + 1..];
+    if suffix.len() != 4 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        eprintln!(
+            "[image_key] derive: wxid {:?} suffix {:?} not 4 hex chars", raw, suffix
+        );
+        return None;
+    }
+
+    let normalized = normalize_wxid(&raw);
+    let wxid_candidates = if normalized != raw {
+        vec![normalized.as_str(), raw.as_str()]
+    } else {
+        vec![raw.as_str()]
+    };
+
+    let suffix_bytes = [
+        u8::from_str_radix(&suffix[..2], 16).ok()?,
+        u8::from_str_radix(&suffix[2..], 16).ok()?,
+    ];
+    let wxid_vec = wxid_candidates.join("\n").into_bytes();
+
+    // 投票值优先，其余候选依次尝试（命中即停）
+    let mut candidates: Vec<u8> = (0..=255u8).filter(|k| *k != voted_xor_key).collect();
+    candidates.insert(0, voted_xor_key);
+
+    for (rank, xor_key) in candidates.iter().enumerate() {
+        eprintln!(
+            "[image_key] derive: xor_key candidate {}/256 = 0x{:02x}",
+            rank + 1,
+            xor_key
+        );
+        if let Some((aes_key, _)) = brute_force_key(*xor_key, &suffix_bytes, &wxid_vec, templates) {
+            return Some(ImageKeyMaterial { aes_key, xor_key: *xor_key });
+        }
+    }
+    None
+}
+
+fn brute_force_key(
+    xor_key: u8,
+    suffix_bytes: &[u8; 2],
+    wxid_vec: &[u8],
+    templates: &[[u8; 16]],
+) -> Option<([u8; 16], u8)> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let total = 1u32 << 24;
+    let chunk = total / workers as u32;
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel();
+    let wxid_vec = Arc::new(wxid_vec.to_vec());
+    let templates = Arc::new(templates.to_vec());
+
+    std::thread::scope(|scope| {
+        for idx in 0..workers {
+            let start = idx as u32 * chunk;
+            let end = if idx + 1 == workers {
+                total
+            } else {
+                (idx as u32 + 1) * chunk
+            };
+            let stop = Arc::clone(&stop);
+            let tx = tx.clone();
+            let wxid_vec = Arc::clone(&wxid_vec);
+            let templates = Arc::clone(&templates);
+            scope.spawn(move || {
+                for upper in start..end {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let uin = (upper << 8) | xor_key as u32;
+                    let uin_ascii = uin.to_string();
+                    let digest = md5::compute(uin_ascii.as_bytes());
+                    if digest.0[0] != suffix_bytes[0] || digest.0[1] != suffix_bytes[1] {
+                        continue;
+                    }
+
+                    for wxid in wxid_vec.split(|b| *b == 0x0a) {
+                        let mut input = Vec::with_capacity(uin_ascii.len() + wxid.len());
+                        input.extend_from_slice(uin_ascii.as_bytes());
+                        input.extend_from_slice(wxid);
+                        let aes_hex = format!("{:x}", md5::compute(input));
+                        let mut aes_key = [0u8; 16];
+                        aes_key.copy_from_slice(&aes_hex.as_bytes()[..16]);
+                        if verify_aes_key(&aes_key, &templates) {
+                            stop.store(true, Ordering::Relaxed);
+                            let _ = tx.send((aes_key, xor_key));
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    drop(tx);
+
+    rx.try_iter().next()
 }
 
 fn find_wechat_pid() -> Option<u32> {

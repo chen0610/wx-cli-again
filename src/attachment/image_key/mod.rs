@@ -245,7 +245,7 @@ pub(crate) fn derive_xor_key_from_v2_dat(
         let bytes = fs::read(path)?;
         if bytes.starts_with(&V2_MAGIC) {
             let last = *bytes.last().unwrap();
-            votes.push(last ^ 0xD9);
+            votes.push(last);
             if votes.len() >= sample {
                 return Ok(true);
             }
@@ -257,16 +257,40 @@ pub(crate) fn derive_xor_key_from_v2_dat(
         return Ok(None);
     }
 
+    // XOR 段尾字节 = 图片数据的真实结尾再 XOR xor_key：
+    //   JPEG 以 ... 0xff 0xd9 结束 → 尾字节 = 0xd9 ^ xor_key
+    //   PNG  以 IEND CRC ... 0x82 结束 → 尾字节 = 0x82 ^ xor_key
+    // 单靠 0xd9 投票会在 PNG 占比高的账号上平局（实测 21:21）。改为双众数一致性判定：
+    // 找 (b1, b2) 使 b1^0xd9 == b2^0x82 且两者票数之和最大，对应的 xor_key 即真实值。
     let mut counts = [0usize; 256];
     for vote in &votes {
         counts[*vote as usize] += 1;
     }
-    let (xor_key, top_votes) = counts
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, count)| *count)
-        .map(|(idx, count)| (idx as u8, *count))
-        .expect("votes 非空");
+
+    let mut best: Option<(u8, usize)> = None;
+    for b1 in 0..=255u8 {
+        if counts[b1 as usize] == 0 {
+            continue;
+        }
+        let b2 = b1 ^ 0xD9 ^ 0x82; // b2 ^ 0x82 == b1 ^ 0xd9
+        let total = counts[b1 as usize] + counts[b2 as usize];
+        if best.map(|(_, t)| total > t).unwrap_or(true) {
+            best = Some((b1 ^ 0xD9, total));
+        }
+    }
+
+    let (xor_key, top_votes) = match best {
+        Some(pair) => pair,
+        // 没有成对样本（少见格式），退回单众数
+        None => {
+            let (idx, count) = counts
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, count)| *count)
+                .expect("votes 非空");
+            (idx as u8, *count)
+        }
+    };
     Ok(Some((xor_key, top_votes, votes.len())))
 }
 

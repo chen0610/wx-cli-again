@@ -141,3 +141,33 @@ wx key set "contact/contact.db" "<32-byte-hex-key>"
 wx-cli 的自动扫描在 macOS/Linux 上可能仍然有效（取决于微信版本），但在 Windows 4.2.1.11 上需要手动干预或等待微信未来版本改变密钥存储方式。
 
 本轮的代码改进（多进程扫描、salt 邻接搜索）是正确方向，但需要新的模式匹配策略（如 hook SQLCipher 内部函数）才能命中 4.2.1.11 的密钥存储格式。
+## 附录：V2 图片 AES key 磁盘派生（4.2.1.11 已验证）
+
+本轮逆向在 Windows 4.2.1.11 上完全破解了 V2 图片（`.dat`）的解码材料来源，**不再需要微信进程在线或管理员权限**：
+
+### 算法（已用真实账号数据端到端验证）
+
+1. **AES key**：`md5(str(uin) + wxid)` 的十六进制字符串前 16 字节（ASCII）。
+   - `wxid` 取规范化形式（`chen-0610_0c56` → `chen-0610`），实测用规范化形式命中。
+   - 例：uin=220135775、wxid=`chen-0610` → key=`a0c52c4e10bc6d8a`。
+2. **uin 搜索**：枚举 2^32，用 `md5(str(uin))` 原始摘要前 2 字节 == wxid 目录后缀（4 hex，如 `0c56`）过滤，
+   再对候选做 AES-ECB 模板反验（V2 `.dat` 头 15 字节后的 16 字节块解密应为图片签名）。
+   全量扫描在 8 核机器上约 6 分钟。
+3. **xor_key**：V2 `.dat` 尾部是图片数据真实结尾再 XOR 单字节 key：
+   - JPEG 以 `0xff 0xd9` 结束 → 尾字节 = `0xd9 ^ xor_key`；
+   - PNG 的 IEND CRC 以 `0x82` 结束 → 尾字节 = `0x82 ^ xor_key`。
+   - 旧实现只投 `0xd9` 一票，PNG 占比高的账号会平局（实测 21:21）。
+   - 新实现收集尾字节后做**双众数一致性判定**：找 (b1,b2) 使 `b1^0xd9 == b2^0x82` 且票数之和最大。
+   - 实测 16314 个 `.dat`：`0x86`（JPEG，6414 个）与 `0xdd`（PNG，4064 个）都指向 `xor_key = 0x5f = uin & 0xff`，与 macOS 规则一致。
+
+### 实现位置
+
+- `src/attachment/image_key/mod.rs`：`derive_xor_key_from_v2_dat` 双众数投票。
+- `src/attachment/image_key/windows.rs`：`derive_key_from_disk` 磁盘派生主路径 + 内存扫描 fallback；
+  成功后经 `image_key_file` 缓存（默认 `<db_dir>/.image_key_cache.json`），后续提取零开销。
+
+### 验证记录
+
+- `wx extract` 端到端：95901 字节 PNG，签名/IEND 完整。
+- 删除缓存后重跑：磁盘派生路径独立命中，缓存重新生成 `aes_key=a0c52c4e10bc6d8a, xor_key=95(0x5f)`。
+- `cargo test image_key`：4 passed。
